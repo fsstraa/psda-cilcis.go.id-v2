@@ -10,6 +10,7 @@
  */
 
 require_once __DIR__ . '/../includes/config.php';
+sendNoCacheHeaders();
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 
@@ -26,20 +27,11 @@ function getClientIpAddress() {
 }
 
 function checkLoginRateLimit($ip) {
-    $all = readJsonFile(LOGIN_ATTEMPTS_FILE, []);
-    $now = time();
-    $records = isset($all[$ip]) && is_array($all[$ip]) ? $all[$ip] : [];
-    $recent = array_values(array_filter($records, function ($ts) use ($now) {
-        return ($now - (int)$ts) < LOGIN_LOCKOUT_SECONDS;
-    }));
-
-    if (count($recent) >= MAX_LOGIN_ATTEMPTS) {
-        $oldest = min($recent);
-        $waitSec = max(60, LOGIN_LOCKOUT_SECONDS - ($now - (int)$oldest));
-        $waitMin = (int)ceil($waitSec / 60);
+    $res = checkAndRecordIpRateLimit(LOGIN_ATTEMPTS_FILE, $ip, MAX_LOGIN_ATTEMPTS, LOGIN_LOCKOUT_SECONDS, false);
+    if (!$res['allowed']) {
         jsonResponse(
             'error',
-            "Terlalu banyak percobaan login gagal. Silakan coba kembali dalam {$waitMin} menit.",
+            "Terlalu banyak percobaan login gagal. Silakan coba kembali dalam {$res['waitMin']} menit.",
             null,
             429
         );
@@ -47,27 +39,8 @@ function checkLoginRateLimit($ip) {
 }
 
 function recordFailedLogin($ip) {
-    $all = readJsonFile(LOGIN_ATTEMPTS_FILE, []);
-    $now = time();
-    foreach ($all as $k => $timestamps) {
-        if (!is_array($timestamps)) {
-            unset($all[$k]);
-            continue;
-        }
-        $filtered = array_values(array_filter($timestamps, function ($ts) use ($now) {
-            return ($now - (int)$ts) < LOGIN_LOCKOUT_SECONDS;
-        }));
-        if (empty($filtered)) {
-            unset($all[$k]);
-        } else {
-            $all[$k] = $filtered;
-        }
-    }
-    if (!isset($all[$ip])) {
-        $all[$ip] = [];
-    }
-    $all[$ip][] = $now;
-    writeJsonFile(LOGIN_ATTEMPTS_FILE, $all);
+    checkAndRecordIpRateLimit(LOGIN_ATTEMPTS_FILE, $ip, MAX_LOGIN_ATTEMPTS + 1, LOGIN_LOCKOUT_SECONDS, true);
+    usleep(250000); // Perlambat percobaan brute-force 250ms
 }
 
 function clearFailedLogins($ip) {
@@ -92,16 +65,18 @@ if ($method === 'GET') {
 
 // 2. POST: Login, Logout, atau Ganti Kata Sandi
 if ($method === 'POST') {
-    $raw = file_get_contents('php://input');
-    $body = json_decode($raw, true);
+    $body = readJsonBody(16384);
     if (!is_array($body)) {
         $body = $_POST;
     }
 
     $action = $body['action'] ?? 'login';
 
-    // A. Logout
+    // A. Logout (Verifikasi CSRF bila masih memiliki sesi aktif)
     if ($action === 'logout') {
+        if (isAdminLoggedIn() && !verifyCsrfToken()) {
+            jsonResponse('error', 'Token keamanan (CSRF) tidak valid.', null, 403);
+        }
         $_SESSION = [];
         if (ini_get('session.use_cookies')) {
             $params = session_get_cookie_params();

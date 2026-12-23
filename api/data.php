@@ -11,6 +11,7 @@
 
 require_once __DIR__ . '/../includes/config.php';
 require_once __DIR__ . '/tma_resmi.php';
+sendNoCacheHeaders();
 
 $method = $_SERVER['REQUEST_METHOD'];
 
@@ -37,10 +38,9 @@ if ($method === 'GET') {
 if ($method === 'POST') {
     requireAdmin();
 
-    $rawInput = file_get_contents('php://input');
-    $payload = json_decode($rawInput, true);
+    $payload = readJsonBody(2097152); // Maks 2 MB
 
-    if (!$payload || !is_array($payload)) {
+    if (!$payload || !is_array($payload) || array_keys($payload) === range(0, count($payload) - 1)) {
         jsonResponse('error', 'Payload JSON tidak valid', null, 400);
     }
 

@@ -42,9 +42,12 @@ if (!isset($mimeMap[$ext])) {
     jsonResponse('error', 'Tipe berkas tidak diizinkan', null, 403);
 }
 
+$disposition = in_array($ext, ['doc', 'docx'], true) ? 'attachment' : 'inline';
+header('X-Content-Type-Options: nosniff');
+header("Content-Security-Policy: sandbox");
 header('Content-Type: ' . $mimeMap[$ext]);
 header('Content-Length: ' . filesize($targetPath));
-header('Content-Disposition: inline; filename="' . $name . '"');
+header('Content-Disposition: ' . $disposition . '; filename="' . $name . '"');
 header('Cache-Control: private, no-store');
 readfile($targetPath);
 exit;

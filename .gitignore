@@ -12,4 +12,5 @@ data/notifikasi_config.json
 data/notifikasi_log.json
 data/admin_auth.json
 data/login_attempts.json
+data/submission_attempts.json
 data/sessions/

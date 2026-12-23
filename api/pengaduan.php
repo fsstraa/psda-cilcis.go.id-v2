@@ -12,6 +12,7 @@
 
 require_once __DIR__ . '/../includes/config.php';
 require_once __DIR__ . '/../includes/notifier.php';
+sendNoCacheHeaders();
 
 $method = $_SERVER['REQUEST_METHOD'];
 
@@ -27,8 +28,8 @@ if ($method === 'GET') {
     // Aksi publik: cek status tiket (hanya metadata aman, tanpa data pribadi)
     if (($_GET['action'] ?? '') === 'cek_tiket') {
         $kode = strtoupper(trim($_GET['tiket'] ?? ''));
-        if ($kode === '') {
-            jsonResponse('error', 'Nomor tiket wajib diisi', null, 400);
+        if ($kode === '' || !preg_match('/^[A-Z]{2,5}-\d{1,6}$/', $kode)) {
+            jsonResponse('error', 'Format nomor tiket tidak valid', null, 400);
         }
         foreach (readJsonFile(PENGADUAN_FILE, []) as $item) {
             if (strtoupper($item['tiket'] ?? '') === $kode) {
@@ -50,9 +51,23 @@ if ($method === 'GET') {
 
     if ($action === 'config') {
         $cfg = getNotificationConfig();
+        $maskSecret = function ($val) {
+            $s = trim((string)$val);
+            if ($s === '') return '';
+            if (strlen($s) <= 6) return str_repeat('*', strlen($s));
+            return str_repeat('*', 8) . substr($s, -4);
+        };
+        $safeCfg = $cfg;
+        $safeCfg['hasSmtpAppPassword'] = trim((string)($cfg['smtpAppPassword'] ?? '')) !== '';
+        $safeCfg['hasFonnteToken'] = trim((string)($cfg['fonnteToken'] ?? '')) !== '';
+        $safeCfg['hasTelegramBotToken'] = trim((string)($cfg['telegramBotToken'] ?? '')) !== '';
+        $safeCfg['smtpAppPassword'] = $maskSecret($cfg['smtpAppPassword'] ?? '');
+        $safeCfg['fonnteToken'] = $maskSecret($cfg['fonnteToken'] ?? '');
+        $safeCfg['telegramBotToken'] = $maskSecret($cfg['telegramBotToken'] ?? '');
+
         $logs = readJsonFile(NOTIF_LOG_FILE, []);
         jsonResponse('success', 'Konfigurasi notifikasi berhasil dimuat', [
-            'config' => $cfg,
+            'config' => $safeCfg,
             'logs' => array_slice($logs, 0, 50)
         ]);
     }
@@ -86,8 +101,7 @@ if ($method === 'POST') {
 
     // Tangani request JSON (Admin Actions atau JSON Submit)
     if (strpos($contentType, 'application/json') !== false) {
-        $raw = file_get_contents('php://input');
-        $body = json_decode($raw, true) ?? [];
+        $body = readJsonBody(1048576) ?? [];
         $action = $body['action'] ?? '';
 
         if ($action === 'clear') {
@@ -172,8 +186,11 @@ if ($method === 'POST') {
                     return $currentCfg[$key] ?? '';
                 }
                 $val = trim((string)$body[$key]);
-                // Jangan hapus token/sandi yang sudah tersimpan bila kolom dikosongkan
-                return $val !== '' ? $val : ($currentCfg[$key] ?? '');
+                // Jangan hapus atau timpa token/sandi dengan placeholder bertanda ****
+                if ($val === '' || strpos($val, '****') === 0) {
+                    return $currentCfg[$key] ?? '';
+                }
+                return $val;
             };
             $newCfg = array_merge($currentCfg, [
                 'adminEmail' => trim($body['adminEmail'] ?? ADMIN_NOTIFY_EMAIL) ?: ADMIN_NOTIFY_EMAIL,
@@ -189,14 +206,20 @@ if ($method === 'POST') {
     }
 
     // --------------------------------------------------------------------------
-    // Proses Pengiriman Formulir Publik (Pengaduan, Magang/PKL, Narasumber)
+    // Proses Pengiriman Formulir Publik (Pengaduan, Magang/PKL, Narasumber, Data)
     // --------------------------------------------------------------------------
+    $clientIp = $_SERVER['REMOTE_ADDR'] ?? '127.0.0.1';
+    $rateCheck = checkAndRecordIpRateLimit(SUBMISSION_ATTEMPTS_FILE, $clientIp, 5, 600, true);
+    if (!$rateCheck['allowed']) {
+        jsonResponse('error', "Terlalu banyak pengiriman permohonan dari jaringan Anda. Silakan coba lagi dalam {$rateCheck['waitMin']} menit.", null, 429);
+    }
+
     $source = (strpos($contentType, 'application/json') !== false)
-        ? (json_decode(file_get_contents('php://input'), true) ?? [])
+        ? (readJsonBody(1048576) ?? [])
         : $_POST;
 
     $tipe = strtolower(trim($source['tipe'] ?? 'pengaduan'));
-    if (!in_array($tipe, ['pengaduan', 'pkl', 'narasumber'], true)) {
+    if (!in_array($tipe, ['pengaduan', 'pkl', 'narasumber', 'data'], true)) {
         $tipe = 'pengaduan';
     }
 
@@ -236,20 +259,26 @@ if ($method === 'POST') {
         if ($fileSize <= 5 * 1024 * 1024) {
             $ext = strtolower(pathinfo($fileName, PATHINFO_EXTENSION));
             $allowed = ['jpg', 'jpeg', 'png', 'pdf', 'doc', 'docx'];
-            $mimeOk = true;
+            $mimeOk = false;
             if (in_array($ext, ['jpg', 'jpeg', 'png'], true)) {
                 $imgInfo = @getimagesize($fileTmp);
                 $mimeOk = $imgInfo && in_array($imgInfo['mime'] ?? '', ['image/jpeg', 'image/png'], true);
-            } elseif ($ext === 'pdf' && function_exists('finfo_open')) {
+            } elseif (function_exists('finfo_open')) {
                 $finfo = @finfo_open(FILEINFO_MIME_TYPE);
                 $mime = $finfo ? @finfo_file($finfo, $fileTmp) : '';
                 if ($finfo) @finfo_close($finfo);
-                $mimeOk = ($mime === 'application/pdf');
+                $validMimes = [
+                    'pdf'  => ['application/pdf'],
+                    'doc'  => ['application/msword', 'application/octet-stream'],
+                    'docx' => ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'application/zip']
+                ];
+                $mimeOk = in_array($mime, $validMimes[$ext] ?? [], true);
             }
             if (in_array($ext, $allowed, true) && $mimeOk) {
-                $cleanName = time() . '_' . preg_replace('/[^a-zA-Z0-9_\.-]/', '_', basename($fileName));
+                $cleanName = 'lampiran_' . date('Ymd_His') . '_' . substr(bin2hex(random_bytes(4)), 0, 8) . '.' . $ext;
                 $destPath = UPLOADS_PATH . DIRECTORY_SEPARATOR . $cleanName;
                 if (move_uploaded_file($fileTmp, $destPath)) {
+                    @chmod($destPath, 0640);
                     $lampiranNama = 'uploads/' . $cleanName;
                 }
             }

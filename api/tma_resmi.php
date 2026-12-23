@@ -527,10 +527,12 @@ function syncOfficialTMAData($force = false) {
     $registry = getOfficialStationRegistry();
 
     // Periksa cache TTL (default 180 detik / 3 menit agar respons cepat & tidak membebani server pemerintah)
+    // Untuk permintaan publik dengan force=1, tetap terapkan jeda minimal 30 detik guna mencegah DoS keluar
     $lastSyncEpoch = isset($data['tmaMeta']['lastExternalSyncEpoch']) ? (int) $data['tmaMeta']['lastExternalSyncEpoch'] : 0;
     $cacheAge = time() - $lastSyncEpoch;
 
-    if (!$force && $lastSyncEpoch > 0 && $cacheAge < 180 && !empty($data['monitoringTMA'])) {
+    $minCooldown = ($force && isAdminLoggedIn()) ? 0 : ($force ? 30 : 180);
+    if ($lastSyncEpoch > 0 && $cacheAge < $minCooldown && !empty($data['monitoringTMA'])) {
         return [
             'synced'    => false,
             'cached'    => true,

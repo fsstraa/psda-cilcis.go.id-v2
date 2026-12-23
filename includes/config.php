@@ -21,6 +21,7 @@ define('NOTIF_LOG_FILE', DATA_PATH . DIRECTORY_SEPARATOR . 'notifikasi_log.json'
 define('NOTIF_CONFIG_FILE', DATA_PATH . DIRECTORY_SEPARATOR . 'notifikasi_config.json');
 define('ADMIN_AUTH_FILE', DATA_PATH . DIRECTORY_SEPARATOR . 'admin_auth.json');
 define('LOGIN_ATTEMPTS_FILE', DATA_PATH . DIRECTORY_SEPARATOR . 'login_attempts.json');
+define('SUBMISSION_ATTEMPTS_FILE', DATA_PATH . DIRECTORY_SEPARATOR . 'submission_attempts.json');
 define('ADMIN_IDLE_TIMEOUT', 7200); // 2 jam tidak aktif otomatis logout
 
 // Pastikan folder data, sessions, uploads, dan uploads/images tersedia
@@ -30,11 +31,24 @@ foreach ([DATA_PATH, SESSION_PATH, UPLOADS_PATH, UPLOADS_IMG_PATH] as $dir) {
     }
 }
 
+// Nonaktifkan tampilan error PHP ke browser di mode web agar path/stack-trace tidak bocor
+if (PHP_SAPI !== 'cli') {
+    @ini_set('display_errors', '0');
+    @ini_set('log_errors', '1');
+}
+
+$isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+    || (strtolower((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '')) === 'https');
+
 // Header keamanan dasar untuk respons HTTP web (diabaikan pada mode CLI build)
 if (PHP_SAPI !== 'cli' && !headers_sent()) {
     header('X-Content-Type-Options: nosniff');
     header('X-Frame-Options: SAMEORIGIN');
     header('Referrer-Policy: strict-origin-when-cross-origin');
+    header('Permissions-Policy: geolocation=(self), microphone=(), camera=()');
+    if ($isHttps) {
+        header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
+    }
 }
 
 // Mulai session secara aman jika belum aktif
@@ -45,7 +59,6 @@ if (session_status() === PHP_SESSION_NONE) {
             session_save_path(SESSION_PATH);
         }
     }
-    $isHttps = !empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off';
     @session_start([
         'cookie_httponly' => true,
         'cookie_samesite' => 'Lax',
@@ -97,15 +110,93 @@ function readJsonFile($filePath, $fallback = []) {
 }
 
 /**
- * Helper untuk menulis berkas JSON secara aman
+ * Helper untuk menulis berkas JSON secara atomik (mencegah korup saat akses bersamaan)
  */
 function writeJsonFile($filePath, $data) {
     $json = json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE);
+    if ($json === false) {
+        return false;
+    }
+    $dir = dirname($filePath);
+    $tmpFile = @tempnam($dir, 'tmp_json_');
+    if ($tmpFile !== false) {
+        if (@file_put_contents($tmpFile, $json, LOCK_EX) !== false) {
+            @chmod($tmpFile, 0640);
+            if (@rename($tmpFile, $filePath)) {
+                return true;
+            }
+        }
+        @unlink($tmpFile);
+    }
     $res = @file_put_contents($filePath, $json, LOCK_EX);
     if ($res === false) {
         $res = @file_put_contents($filePath, $json);
     }
     return $res !== false;
+}
+
+/**
+ * Helper untuk membaca payload JSON dengan batas ukuran maksimal
+ */
+function readJsonBody($maxBytes = 2097152) {
+    $raw = file_get_contents('php://input', false, null, 0, $maxBytes + 1);
+    if ($raw === false || strlen($raw) > $maxBytes) {
+        jsonResponse('error', 'Ukuran data permintaan melebihi batas yang diizinkan.', null, 413);
+    }
+    $decoded = json_decode($raw, true);
+    return is_array($decoded) ? $decoded : null;
+}
+
+/**
+ * Helper rate-limiter berbasis IP dengan pembersihan otomatis & batas entri
+ */
+function checkAndRecordIpRateLimit($bucketFile, $ip, $maxAttempts, $windowSeconds, $recordNow = false) {
+    $all = readJsonFile($bucketFile, []);
+    $now = time();
+
+    foreach ($all as $k => $timestamps) {
+        if (!is_array($timestamps)) {
+            unset($all[$k]);
+            continue;
+        }
+        $filtered = array_values(array_filter($timestamps, function ($ts) use ($now, $windowSeconds) {
+            return ($now - (int)$ts) < $windowSeconds;
+        }));
+        if (empty($filtered)) {
+            unset($all[$k]);
+        } else {
+            $all[$k] = $filtered;
+        }
+    }
+
+    // Batasi maksimal 1000 IP terlacak untuk mencegah pembengkakan disk saat serangan rotasi IP
+    if (count($all) > 1000) {
+        $all = array_slice($all, -1000, 1000, true);
+    }
+
+    $recent = $all[$ip] ?? [];
+    if (count($recent) >= $maxAttempts) {
+        $oldest = min($recent);
+        $waitSec = max(60, $windowSeconds - ($now - (int)$oldest));
+        $waitMin = (int)ceil($waitSec / 60);
+        return ['allowed' => false, 'waitMin' => $waitMin];
+    }
+
+    if ($recordNow) {
+        $all[$ip][] = $now;
+        writeJsonFile($bucketFile, $all);
+    }
+    return ['allowed' => true, 'waitMin' => 0];
+}
+
+/**
+ * Header anti-cache untuk halaman admin & respons API sensitif
+ */
+function sendNoCacheHeaders() {
+    if (PHP_SAPI !== 'cli' && !headers_sent()) {
+        header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+        header('Pragma: no-cache');
+    }
 }
 
 /**
